@@ -1,200 +1,586 @@
-// AUTHOR:	Theodore Thorpe
-// DATE:	10/27/25
-// DESCRIPTION : Capture the period of a square wave connected to Port B pin 6
+
+
 #include "..\Library\LCD.h"
-#include "stm32f4xx.h" // Device header
+#include "stm32f4xx.h"
+#include "Keypad.h"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
-#define PA1 1
-#define PA2 2
-int ADC_DATA1=0; // GLobal variable to store the ADC conversion
-int ADC_DATA2=0; // GLobal variable to store the ADC conversion
-float adcVoltage1;
-float adcVoltage2; 
-int angle;
-int adcIndex =0; // 0 = CH1 (PA1), 1 = CH2 (PA2)
+#include <stdlib.h>
+
 //=============================================================================
-// GLOBAL VARIABLES & CONSTANTS
+// HARDWARE PIN DEFINITIONS
+//=============================================================================
+#define PA1 1               // ADC Channel 1 - Light Sensor 1
+#define PA2 2               // ADC Channel 2 - Light Sensor 2
+#define TIM4_CH4 15         // PD15 - PWM output to servo
+
+//=============================================================================
+// SYSTEM MODE DEFINITIONS
 //=============================================================================
 
-#define TIM4_CH4 15	// this will create the pwm signal to control servo port b pin 6
-/*reminder that duty cycle controls the angle of the motors axle thing*/
-float dutyTime; 
+/**
+ * System Operating Modes
+ * 
+ * MODE_AUTO:   Automatic sun tracking enabled
+ *              - Reads light sensors continuously
+ *              - Adjusts servo angle to follow brightest light
+ *              - User can override at any time
+ * 
+ * MODE_MANUAL: Manual control via keypad
+ *              - Light sensors read but ignored
+ *              - Servo position controlled only by keypad commands
+ *              - Useful for testing, maintenance, or specific positioning
+ */
+typedef enum {
+    MODE_AUTO,      // Automatic sun tracking
+    MODE_MANUAL     // Manual keypad control
+} SystemMode_t;
+
+// Current system mode (starts in AUTO)
+SystemMode_t currentMode = MODE_AUTO;
+
 //=============================================================================
-// main function
+// COMMAND BUFFER DEFINITIONS
 //=============================================================================
+
+#define BUFFER_SIZE 10      // Maximum command length
+
+// Command buffer for storing keypad input
+char commandBuffer[BUFFER_SIZE];
+uint8_t bufferIndex = 0;
+
+//=============================================================================
+// GLOBAL VARIABLES - ADC and Servo Control
+//=============================================================================
+
+// ADC raw values (0-1023, 10-bit resolution)
+int ADC_DATA1 = 0;          // Raw value from light sensor 1
+int ADC_DATA2 = 0;          // Raw value from light sensor 2
+
+// ADC converted voltages (0-3.0V)
+float adcVoltage1;          // Voltage from sensor 1
+float adcVoltage2;          // Voltage from sensor 2
+
+// Servo control
+int angle;                  // Current servo angle (0-180 degrees)
+int adcIndex = 0;           // ADC channel selector (0 or 1)
+
+// Legacy variable (unused but kept for compatibility)
+float dutyTime;
+
+//=============================================================================
+// FUNCTION PROTOTYPES
+//=============================================================================
+
+// Existing functions
 void setAngle(int angle);
-void adcInit(){
-	// initialize clock for Port A and ADC
-	RCC->AHB1ENR|=RCC_AHB1ENR_GPIOAEN;
-	RCC->APB2ENR |= RCC_APB2ENR_ADC1EN; 
-	
-		
-	// initialize Port A pin 1 as ADC pin
-	GPIOA->MODER |= (3 << 2*PA1); // set as analog function mode
-	GPIOA->MODER |= (3 << 2*PA2); // set as analog function mode
-	
-	
-	// Set resolution to 10 bit in CR1 register (default is 12 bit)
-	
-	ADC1->CR1 |= (1 << ADC_CR1_RES_Pos); 
-	
-	// enable scan mode for multiple inputs 
-	ADC1->CR1 |= 1<< ADC_CR1_SCAN_Pos;
-	
-	// Set Sampling time to 84 (100) cycles in SMPR2 register (default is 000 3 cycles)
-	ADC1->SMPR2 |= 4 << ADC_SMPR2_SMP1_Pos;		// SMP1 is pin 1 
-	ADC1->SMPR2 |= 4 << ADC_SMPR2_SMP2_Pos;		// SMP2  is pin 2
-	
-	// Set Continuous sampling mode ADC (CR2 register)
-	ADC1->CR2 |= ADC_CR2_CONT; 
+void adcInit(void);
 
-	// set Sequencing length to 2 on SQR1 register
-	ADC1->SQR1 |= 1 << ADC_SQR1_L_Pos; 
-	
+// New keypad functions
+void processKeyInput(char key);
+void executeCommand(void);
+void clearCommandBuffer(void);
+void displayStatus(void);
 
-	// Specify channel number 1 of the 1st conversion in SQR3 register
-	ADC1->SQR3 |=  (1 << ADC_SQR3_SQ1_Pos); 
-	// Specify channel number 2 to the 2nd conversion in SQR3 register
-	ADC1->SQR3 |=  (2 << ADC_SQR3_SQ2_Pos);
+//=============================================================================
+// ADC INITIALIZATION
+//=============================================================================
 
-	// Set end of conversion to end after each regular conversion instead of sequence
-	ADC1->CR2 |= 1 << ADC_CR2_EOCS_Pos; 
-
-	
-	//Set end of conversion interrupt in CR1 register
-	ADC1->CR1 |= ADC_CR1_EOCIE; // enables end of conversion interrupt
-	
-	
-	// Turn on ADC conversion 
-	ADC1->CR2 |= ADC_CR2_ADON; 
-	
-	
-	// Start Conversion
-	ADC1->CR2 |= ADC_CR2_SWSTART; 
-	
-	// LET NVIC handle ADC Interrupts
-	__enable_irq();
-	NVIC_ClearPendingIRQ(ADC_IRQn);
-	NVIC_SetPriority(ADC_IRQn,0);
-	NVIC_EnableIRQ(ADC_IRQn);
-	
-	
+/**
+ * @brief Initialize ADC for dual light sensor reading
+ * 
+ * Configuration:
+ * - ADC1 in scan mode (reads multiple channels sequentially)
+ * - 10-bit resolution (0-1023)
+ * - Continuous conversion mode
+ * - Channels: PA1 (CH1), PA2 (CH2)
+ * - Interrupt-driven (ADC_IRQHandler updates ADC_DATA1, ADC_DATA2)
+ */
+void adcInit()
+{
+    // Enable clocks
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;    // GPIO Port A clock
+    RCC->APB2ENR |= RCC_APB2ENR_ADC1EN;     // ADC1 clock
+    
+    // Configure PA1 and PA2 as analog inputs
+    GPIOA->MODER |= (3 << 2*PA1);           // PA1 analog mode
+    GPIOA->MODER |= (3 << 2*PA2);           // PA2 analog mode
+    
+    // Set ADC resolution to 10-bit (default is 12-bit)
+    ADC1->CR1 |= (1 << ADC_CR1_RES_Pos);
+    
+    // Enable scan mode for reading multiple channels
+    ADC1->CR1 |= 1 << ADC_CR1_SCAN_Pos;
+    
+    // Set sampling time to 84 cycles for both channels
+    ADC1->SMPR2 |= 4 << ADC_SMPR2_SMP1_Pos; // CH1 (PA1)
+    ADC1->SMPR2 |= 4 << ADC_SMPR2_SMP2_Pos; // CH2 (PA2)
+    
+    // Enable continuous conversion mode
+    ADC1->CR2 |= ADC_CR2_CONT;
+    
+    // Set sequence length to 2 channels
+    ADC1->SQR1 |= 1 << ADC_SQR1_L_Pos;
+    
+    // Configure conversion sequence
+    ADC1->SQR3 |= (1 << ADC_SQR3_SQ1_Pos);  // 1st conversion: CH1
+    ADC1->SQR3 |= (2 << ADC_SQR3_SQ2_Pos);  // 2nd conversion: CH2
+    
+    // End of conversion after each conversion (not sequence)
+    ADC1->CR2 |= 1 << ADC_CR2_EOCS_Pos;
+    
+    // Enable end-of-conversion interrupt
+    ADC1->CR1 |= ADC_CR1_EOCIE;
+    
+    // Turn on ADC
+    ADC1->CR2 |= ADC_CR2_ADON;
+    
+    // Start conversion
+    ADC1->CR2 |= ADC_CR2_SWSTART;
+    
+    // Configure NVIC for ADC interrupts
+    __enable_irq();
+    NVIC_ClearPendingIRQ(ADC_IRQn);
+    NVIC_SetPriority(ADC_IRQn, 0);
+    NVIC_EnableIRQ(ADC_IRQn);
 }
+
+//=============================================================================
+// SERVO CONTROL
+//=============================================================================
+
+/**
+ * @brief Set servo angle
+ * 
+ * @param angle - Desired angle (0-180 degrees)
+ *                0° = fully counter-clockwise
+ *                90° = center position
+ *                180° = fully clockwise
+ * 
+ * PWM Details:
+ * - Frequency: 50 Hz (20ms period)
+ * - Pulse width: 1.0ms to 2.1ms
+ * - Formula: CCR4 = (angle * 10) + 300
+ *   - 0°   → CCR4 = 300  (1.0ms pulse)
+ *   - 90°  → CCR4 = 1200 (1.5ms pulse)
+ *   - 180° → CCR4 = 2100 (2.1ms pulse)
+ */
+void setAngle(int angle)
+{
+    TIM4->CCR4 = (angle * 10) + 300;
+}
+
+//=============================================================================
+// ADC INTERRUPT HANDLER
+//=============================================================================
+
+/**
+ * @brief ADC conversion complete interrupt
+ * 
+ * Called automatically when ADC completes a conversion
+ * Alternates between storing CH1 and CH2 data
+ */
+void ADC_IRQHandler(void)
+{
+    if (ADC1->SR & ADC_SR_EOC)
+    {
+        uint16_t sample = ADC1->DR;         // Read data (clears EOC flag)
+        
+        if (adcIndex == 0) {
+            ADC_DATA1 = sample;              // Store CH1 (PA1)
+        } else {
+            ADC_DATA2 = sample;              // Store CH2 (PA2)
+        }
+        
+        adcIndex ^= 1;                       // Toggle 0 <-> 1
+    }
+}
+
+//=============================================================================
+// KEYPAD COMMAND PROCESSING
+//=============================================================================
+
+/**
+ * @brief Process individual keypress from keypad
+ * 
+ * @param key - Character from Keypad_GetKey() ('0'-'9', '*', '#', or NO_KEY)
+ * 
+ * Behavior:
+ * - '#' : Execute command in buffer
+ * - '*' : Clear command buffer
+ * - '0'-'9' : Add digit to buffer
+ */
+void processKeyInput(char key)
+{
+    if (key == '#') {
+        // Execute command
+        executeCommand();
+        clearCommandBuffer();
+    }
+    else if (key == '*') {
+        // Clear buffer
+        clearCommandBuffer();
+        
+        place_lcd_cursor(0xC0);
+        lcd_print_str("Cleared         ");
+        delay(500);
+    }
+    else {
+        // Add digit to buffer
+        if (bufferIndex < BUFFER_SIZE - 1) {
+            commandBuffer[bufferIndex] = key;
+            bufferIndex++;
+            commandBuffer[bufferIndex] = '\0';  // Null terminate
+            
+            // Display what user is typing
+            place_lcd_cursor(0xC0);
+            lcd_print_str("Cmd: ");
+            lcd_print_str(commandBuffer);
+            lcd_print_str("     ");  // Clear rest of line
+        }
+        else {
+            // Buffer full
+            place_lcd_cursor(0xC0);
+            lcd_print_str("Buffer Full!    ");
+            delay(500);
+            clearCommandBuffer();
+        }
+    }
+}
+
+/**
+ * @brief Execute command stored in buffer
+ * 
+ * Recognized Commands:
+ * - "0000" : Switch to AUTO mode (sun tracking)
+ * - "1XXX" : Switch to MANUAL mode, set angle to XXX (000-180)
+ * - "2"    : Increment angle by 5° (MANUAL mode only)
+ * - "8"    : Decrement angle by 5° (MANUAL mode only)
+ * - "5"    : Return to center position (90°)
+ */
+void executeCommand(void)
+{
+    //-------------------------------------------------------------------------
+    // Command: "0000" = Switch to AUTO mode
+    //-------------------------------------------------------------------------
+    if (strcmp(commandBuffer, "0000") == 0) {
+        currentMode = MODE_AUTO;
+        
+        place_lcd_cursor(0x80);
+        lcd_print_str("Mode: AUTO      ");
+        place_lcd_cursor(0xC0);
+        lcd_print_str("Sun Tracking ON ");
+        delay(1000);
+    }
+    
+    //-------------------------------------------------------------------------
+    // Command: "1XXX" = MANUAL mode, set angle to XXX
+    //-------------------------------------------------------------------------
+    else if (commandBuffer[0] == '1' && bufferIndex == 4) {
+        currentMode = MODE_MANUAL;
+        
+        // Extract angle from last 3 digits
+        // Example: "1090" → "090" → 90
+        char angleStr[4];
+        angleStr[0] = commandBuffer[1];
+        angleStr[1] = commandBuffer[2];
+        angleStr[2] = commandBuffer[3];
+        angleStr[3] = '\0';
+        
+        int newAngle = atoi(angleStr);
+        
+        // Validate angle range
+        if (newAngle >= 0 && newAngle <= 180) {
+            angle = newAngle;
+            setAngle(angle);
+            
+            place_lcd_cursor(0x80);
+            lcd_print_str("Mode: MANUAL    ");
+            
+            char display[17];
+            sprintf(display, "Angle: %d deg   ", angle);
+            place_lcd_cursor(0xC0);
+            lcd_print_str(display);
+            delay(1000);
+        }
+        else {
+            // Invalid angle
+            place_lcd_cursor(0xC0);
+            lcd_print_str("Angle 0-180!    ");
+            delay(1000);
+        }
+    }
+    
+    //-------------------------------------------------------------------------
+    // Command: "2" = Increment angle by 5 degrees
+    //-------------------------------------------------------------------------
+    else if (strcmp(commandBuffer, "2") == 0) {
+        if (currentMode == MODE_MANUAL) {
+            angle += 5;
+            if (angle > 180) angle = 180;   // Clamp to max
+            setAngle(angle);
+            
+            char display[17];
+            sprintf(display, "Angle: %d deg   ", angle);
+            place_lcd_cursor(0xC0);
+            lcd_print_str(display);
+            delay(500);
+        }
+        else {
+            // Must be in MANUAL mode
+            place_lcd_cursor(0xC0);
+            lcd_print_str("Use in MANUAL!  ");
+            delay(1000);
+        }
+    }
+    
+    //-------------------------------------------------------------------------
+    // Command: "8" = Decrement angle by 5 degrees
+    //-------------------------------------------------------------------------
+    else if (strcmp(commandBuffer, "8") == 0) {
+        if (currentMode == MODE_MANUAL) {
+            angle -= 5;
+            if (angle < 0) angle = 0;       // Clamp to min
+            setAngle(angle);
+            
+            char display[17];
+            sprintf(display, "Angle: %d deg   ", angle);
+            place_lcd_cursor(0xC0);
+            lcd_print_str(display);
+            delay(500);
+        }
+        else {
+            // Must be in MANUAL mode
+            place_lcd_cursor(0xC0);
+            lcd_print_str("Use in MANUAL!  ");
+            delay(1000);
+        }
+    }
+    
+    //-------------------------------------------------------------------------
+    // Command: "5" = Return to center position (90 degrees)
+    //-------------------------------------------------------------------------
+    else if (strcmp(commandBuffer, "5") == 0) {
+        angle = 90;
+        setAngle(angle);
+        
+        place_lcd_cursor(0xC0);
+        lcd_print_str("Center: 90 deg  ");
+        delay(1000);
+    }
+    
+    //-------------------------------------------------------------------------
+    // Unknown command
+    //-------------------------------------------------------------------------
+    else {
+        place_lcd_cursor(0xC0);
+        lcd_print_str("Unknown Cmd!    ");
+        delay(1000);
+    }
+}
+
+/**
+ * @brief Clear the command buffer
+ */
+void clearCommandBuffer(void)
+{
+    memset(commandBuffer, 0, BUFFER_SIZE);
+    bufferIndex = 0;
+}
+
+/**
+ * @brief Update LCD with current system status
+ * 
+ * Display Format:
+ * 
+ * AUTO Mode:
+ * Line 1: "AUTO V1:X.XX    "  (Sensor 1 voltage)
+ * Line 2: "A:XX V2:X.XX    "  (Angle and Sensor 2 voltage)
+ * 
+ * MANUAL Mode:
+ * Line 1: "MANUAL Ang:XX   "  (Current angle)
+ * Line 2: "                "  (Blank)
+ */
+void displayStatus(void)
+{
+    char line1[17], line2[17];
+    
+    if (currentMode == MODE_AUTO) {
+        sprintf(line1, "AUTO V1:%.2f    ", adcVoltage1);
+        sprintf(line2, "A:%d V2:%.2f    ", angle, adcVoltage2);
+    }
+    else {
+        sprintf(line1, "MANUAL Ang:%d   ", angle);
+        sprintf(line2, "                ");
+    }
+    
+    place_lcd_cursor(0x80);
+    lcd_print_str(line1);
+    place_lcd_cursor(0xC0);
+    lcd_print_str(line2);
+}
+
+//=============================================================================
+// MAIN FUNCTION
+//=============================================================================
 
 int main(void)
 {
-	adcInit(); 
-	//char str[20];  
- 	// 1. Enable clocks for timer 4 and GPIO port D
-	// 1. Enable clocks for timer 4 and GPIO port D
-	RCC->APB1ENR |= RCC_APB1ENR_TIM4EN;
-	RCC->AHB1ENR |=	RCC_AHB1ENR_GPIODEN;
-
-
- 	// 2. Set POrtD Pin 15 for Alternate Function
- 	GPIOD->MODER |= (0x2 << 2* TIM4_CH4);			// 10 alternate function mode
- 	GPIOD->AFR[1] |=  (0x2 << 4* (TIM4_CH4 -8));    // AF2 for 
- 
-
-	// 2. Set POrtD Pin 15 for Alternate Function
-	GPIOD->MODER |= (0x2 << 2* TIM4_CH4);			// 10 alternate function mode
-	GPIOD->AFR[1] |=  (0x2 << 4* (TIM4_CH4 -8));    // AF2 for 
-	     
-	
-	// 4. Setup Timer 4 Channel 4 for OUTPUT MODE (CCMR2 register)
-	TIM4->CCMR2 &= ~TIM_CCMR2_CC4S_0;             //00 CC4 IS CONFIGURED AS AN OUTPUT
-	TIM4->CCMR2 &= ~TIM_CCMR2_CC4S_1;             
-	
-	// 5. Select the polarity by writing to the CCxP bit in the CCER register
-	TIM4->CCER |= TIM_CCER_CC4E;
-	
-	TIM4->CCER &= ~(TIM_CCER_CC1NP);	// keep clear
-	TIM4->CCER |= TIM_CCER_CC1P; 		// ACTIVE HIGH MODE
-	// Select the PWM mode (PWM1 or PWM2) by writing OCxM bits in the CCMRx 
-	TIM4->CCMR2 |= (0x6 << TIM_CCMR2_OC4M_Pos); 
-	
-	// Program the period and the duty cycle respectively in the ARR and CCRx registers
-	TIM4->PSC = 19;
-	TIM4->ARR = 15999;  //auto reload register 
-	TIM4->CCR4 = 300; 	// 50% duty cycle time of duty cycle is ~ 5ms range is from 300-2100 center is 1200 for some reason
-	
-	/*------------	5ms = 8000/(16mhz / 16000)-----------------*/
-
-	//Set the preload bit in CCMRx register and the ARPE bit in the CR1 register. 
-	TIM4->CCMR2 |= TIM_CCMR2_OC4PE;
-	TIM4->CCMR2 &= ~TIM_CCMR2_OC4FE;
-	
-	TIM4->CR1 |= TIM_CR1_ARPE; 
-	
-	// Select the counting mode:
-	// 		a. PWM edge aligned mode: the counter must be configured up-counting or down-counting
-	TIM4->CR1 &= ~TIM_CR1_CMS; 	// EDGE ALIGNED LIKE IN SLIDES FROM CLASS
-	TIM4->CR1 |= TIM_CR1_DIR; 
-	
-	// Enable the counter. 
-	TIM4->CR1 |= TIM_CR1_CEN;
-
-	LCD_port_init(); // note LCD competes with use of TIM6 so TIM5 is now in use for LCD timer
-	LCD_init();
-	// place_lcd_cursor(0x80);
-	
-	//setup pins for output
-	/*Main Loop*/
-	int angle = 90; 
-	 
-	setAngle(angle); 
-	
-	while(1){
-		
-		
-		// Convert to volts, Vref = 3.0 V, 10-bit => /1023
-		adcVoltage1 = 3*(float)ADC_DATA1 / 1023.0;
-    adcVoltage2 = 3*(float)ADC_DATA2 / 1023.0;
-		
-		if (fabs(adcVoltage1 - adcVoltage2) > 0.05){
-			if(adcVoltage1 < adcVoltage2){
-				angle = angle -5; 
-				if(angle < 0){
-				angle = 0; 
-				}
-			}
-			else if (adcVoltage1 > adcVoltage2){
-			angle = angle +5; 
-				if (angle > 180){
-					angle = 180; 
-				}
-			}
-		}
-		setAngle(angle); 
-		delay(50);
-
-	}
-}
-void setAngle(int angle){
-	TIM4->CCR4 = (angle*10) +300; 
-}
-void ADC_IRQHandler(void){
-	//NVIC_ClearPendingIRQ(ADC_IRQn);
-	// read the converted value from Register DR into ADC_DATA variable.
-	 // Check End Of Conversion flag (optional but good practice)
-    if (ADC1->SR & ADC_SR_EOC)
+    //-------------------------------------------------------------------------
+    // INITIALIZATION PHASE
+    //-------------------------------------------------------------------------
+    
+    // Initialize ADC for light sensors
+    adcInit();
+    
+    //-------------------------------------------------------------------------
+    // Configure Timer 4 for PWM servo control
+    //-------------------------------------------------------------------------
+    
+    // Enable clocks
+    RCC->APB1ENR |= RCC_APB1ENR_TIM4EN;
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIODEN;
+    
+    // Configure PD15 as alternate function (TIM4_CH4)
+    GPIOD->MODER |= (0x2 << 2* TIM4_CH4);           // Alternate function mode
+    GPIOD->AFR[1] |= (0x2 << 4* (TIM4_CH4 - 8));    // AF2 = TIM4
+    
+    // Configure Timer 4 Channel 4 as output
+    TIM4->CCMR2 &= ~TIM_CCMR2_CC4S_0;               // CC4 configured as output
+    TIM4->CCMR2 &= ~TIM_CCMR2_CC4S_1;
+    
+    // Configure output polarity
+    TIM4->CCER |= TIM_CCER_CC4E;                    // Enable output
+    TIM4->CCER &= ~(TIM_CCER_CC1NP);                // Clear
+    TIM4->CCER |= TIM_CCER_CC1P;                    // Active high
+    
+    // Configure PWM mode 1
+    TIM4->CCMR2 |= (0x6 << TIM_CCMR2_OC4M_Pos);
+    
+    // Configure timer period and duty cycle
+    TIM4->PSC = 19;                                 // Prescaler: 16MHz / 20 = 800kHz
+    TIM4->ARR = 15999;                              // Period: 800kHz / 16000 = 50Hz (20ms)
+    TIM4->CCR4 = 300;                               // Initial duty cycle (0 degrees)
+    
+    // Enable preload
+    TIM4->CCMR2 |= TIM_CCMR2_OC4PE;
+    TIM4->CCMR2 &= ~TIM_CCMR2_OC4FE;
+    TIM4->CR1 |= TIM_CR1_ARPE;
+    
+    // Configure counting mode (edge-aligned, down-counting)
+    TIM4->CR1 &= ~TIM_CR1_CMS;
+    TIM4->CR1 |= TIM_CR1_DIR;
+    
+    // Enable timer
+    TIM4->CR1 |= TIM_CR1_CEN;
+    
+    //-------------------------------------------------------------------------
+    // Initialize LCD
+    //-------------------------------------------------------------------------
+    LCD_port_init();
+    LCD_init();
+    
+    //-------------------------------------------------------------------------
+    // Initialize Keypad
+    //-------------------------------------------------------------------------
+    Keypad_Init();
+    
+    //-------------------------------------------------------------------------
+    // Initialize System State
+    //-------------------------------------------------------------------------
+    currentMode = MODE_AUTO;
+    clearCommandBuffer();
+    angle = 90;
+    setAngle(angle);
+    
+    //-------------------------------------------------------------------------
+    // Display Startup Message
+    //-------------------------------------------------------------------------
+    place_lcd_cursor(0x80);
+    lcd_print_str("System Ready    ");
+    place_lcd_cursor(0xC0);
+    lcd_print_str("Mode: AUTO      ");
+    delay(2000);
+    
+    //=========================================================================
+    // MAIN LOOP
+    //=========================================================================
+    
+    while(1)
     {
-        uint16_t sample = ADC1->DR;   // reading DR clears EOC
-
-        if (adcIndex == 0)
-        {
-            ADC_DATA1 = sample;       // result from CH1 (PA1)
+        //---------------------------------------------------------------------
+        // PHASE 1: Check for keypad input (highest priority)
+        //---------------------------------------------------------------------
+        char key = Keypad_GetKey();
+        
+        if (key != NO_KEY) {
+            // Key pressed - process it
+            processKeyInput(key);
         }
-        else
-        {
-            ADC_DATA2 = sample;       // result from CH2 (PA2)
+        
+        //---------------------------------------------------------------------
+        // PHASE 2: Execute mode-dependent behavior
+        //---------------------------------------------------------------------
+        
+        if (currentMode == MODE_AUTO) {
+            //=================================================================
+            // AUTO MODE: Automatic Sun Tracking
+            //=================================================================
+            
+            // Convert ADC values to voltages (Vref = 3.0V, 10-bit resolution)
+            adcVoltage1 = 3.0 * (float)ADC_DATA1 / 1023.0;
+            adcVoltage2 = 3.0 * (float)ADC_DATA2 / 1023.0;
+            
+            // Check if there's significant difference between sensors
+            // Threshold: 0.05V (prevents jitter from noise)
+            if (fabs(adcVoltage1 - adcVoltage2) > 0.05) {
+                
+                if (adcVoltage1 < adcVoltage2) {
+                    // Sensor 2 brighter - tilt right (decrease angle)
+                    angle = angle - 5;
+                    if (angle < 0) {
+                        angle = 0;  // Limit to minimum
+                    }
+                }
+                else if (adcVoltage1 > adcVoltage2) {
+                    // Sensor 1 brighter - tilt left (increase angle)
+                    angle = angle + 5;
+                    if (angle > 180) {
+                        angle = 180;  // Limit to maximum
+                    }
+                }
+                
+                // Apply new angle to servo
+                setAngle(angle);
+            }
+            
+            // Update LCD display periodically (avoid flicker)
+            static int displayCounter = 0;
+            if (++displayCounter >= 10) {  // Update every 10 loops (500ms)
+                displayStatus();
+                displayCounter = 0;
+            }
         }
-
-        adcIndex ^= 1;                // toggle 0 <-> 1
-
-
+        else if (currentMode == MODE_MANUAL) {
+            //=================================================================
+            // MANUAL MODE: Hold Position
+            //=================================================================
+            
+            // Read sensors but don't act on them
+            adcVoltage1 = 3.0 * (float)ADC_DATA1 / 1023.0;
+            adcVoltage2 = 3.0 * (float)ADC_DATA2 / 1023.0;
+            
+            // Servo holds current position
+            // Only keypad commands can change angle in this mode
+            
+            // Note: displayStatus() is called in executeCommand()
+            // when angle changes via keypad
+        }
+        
+        //---------------------------------------------------------------------
+        // Loop delay - determines scan rate
+        //---------------------------------------------------------------------
+        delay(50);  // 50ms = 20 scans per second
     }
 }
-		
