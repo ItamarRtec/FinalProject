@@ -1,5 +1,4 @@
 
-
 #include "..\Library\LCD.h"
 #include "stm32f4xx.h"
 #include "Keypad.h"
@@ -13,6 +12,8 @@
 //=============================================================================
 #define PA1 1               // ADC Channel 1 - Light Sensor 1
 #define PA2 2               // ADC Channel 2 - Light Sensor 2
+#define PA3 3               // ADC Channel 3 - Charge Controller Voltage
+#define PA4 4               // ADC Channel 4 - Temperature Sensor
 #define TIM4_CH4 15         // PD15 - PWM output to servo
 
 //=============================================================================
@@ -57,14 +58,19 @@ uint8_t bufferIndex = 0;
 // ADC raw values (0-1023, 10-bit resolution)
 int ADC_DATA1 = 0;          // Raw value from light sensor 1
 int ADC_DATA2 = 0;          // Raw value from light sensor 2
+int ADC_DATA3 = 0;          // Raw value from Charge Controller
+int ADC_DATA4 = 0;          // Raw value from Temperature Sensor
 
 // ADC converted voltages (0-3.0V)
 float adcVoltage1;          // Voltage from sensor 1
 float adcVoltage2;          // Voltage from sensor 2
+float adcVoltage3;          // Voltage from Charge Controller
+float adcVoltage4;          // Voltage from Temperature Sensor
+float temperature;          // Temperature in Celsius
 
 // Servo control
 int angle;                  // Current servo angle (0-180 degrees)
-int adcIndex = 0;           // ADC channel selector (0 or 1)
+int adcIndex = 0;           // ADC channel selector (0, 1, 2, or 3)
 
 // Legacy variable (unused but kept for compatibility)
 float dutyTime;
@@ -94,8 +100,8 @@ void displayStatus(void);
  * - ADC1 in scan mode (reads multiple channels sequentially)
  * - 10-bit resolution (0-1023)
  * - Continuous conversion mode
- * - Channels: PA1 (CH1), PA2 (CH2)
- * - Interrupt-driven (ADC_IRQHandler updates ADC_DATA1, ADC_DATA2)
+ * - Channels: PA1 (CH1), PA2 (CH2), PA3 (CH3), PA4 (CH4)
+ * - Interrupt-driven (ADC_IRQHandler updates ADC_DATA1, ADC_DATA2, ADC_DATA3, ADC_DATA4)
  */
 void adcInit()
 {
@@ -103,9 +109,11 @@ void adcInit()
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;    // GPIO Port A clock
     RCC->APB2ENR |= RCC_APB2ENR_ADC1EN;     // ADC1 clock
     
-    // Configure PA1 and PA2 as analog inputs
+    // Configure PA1, PA2, PA3, PA4 as analog inputs
     GPIOA->MODER |= (3 << 2*PA1);           // PA1 analog mode
     GPIOA->MODER |= (3 << 2*PA2);           // PA2 analog mode
+    GPIOA->MODER |= (3 << 2*PA3);           // PA3 analog mode
+    GPIOA->MODER |= (3 << 2*PA4);           // PA4 analog mode
     
     // Set ADC resolution to 10-bit (default is 12-bit)
     ADC1->CR1 |= (1 << ADC_CR1_RES_Pos);
@@ -113,19 +121,23 @@ void adcInit()
     // Enable scan mode for reading multiple channels
     ADC1->CR1 |= 1 << ADC_CR1_SCAN_Pos;
     
-    // Set sampling time to 84 cycles for both channels
+    // Set sampling time to 84 cycles for all channels
     ADC1->SMPR2 |= 4 << ADC_SMPR2_SMP1_Pos; // CH1 (PA1)
     ADC1->SMPR2 |= 4 << ADC_SMPR2_SMP2_Pos; // CH2 (PA2)
+    ADC1->SMPR2 |= 4 << ADC_SMPR2_SMP3_Pos; // CH3 (PA3)
+    ADC1->SMPR2 |= 4 << ADC_SMPR2_SMP4_Pos; // CH4 (PA4)
     
     // Enable continuous conversion mode
     ADC1->CR2 |= ADC_CR2_CONT;
     
-    // Set sequence length to 2 channels
-    ADC1->SQR1 |= 1 << ADC_SQR1_L_Pos;
+    // Set sequence length to 4 channels
+    ADC1->SQR1 |= 3 << ADC_SQR1_L_Pos;
     
     // Configure conversion sequence
     ADC1->SQR3 |= (1 << ADC_SQR3_SQ1_Pos);  // 1st conversion: CH1
     ADC1->SQR3 |= (2 << ADC_SQR3_SQ2_Pos);  // 2nd conversion: CH2
+    ADC1->SQR3 |= (3 << ADC_SQR3_SQ3_Pos);  // 3rd conversion: CH3
+    ADC1->SQR3 |= (4 << ADC_SQR3_SQ4_Pos);  // 4th conversion: CH4
     
     // End of conversion after each conversion (not sequence)
     ADC1->CR2 |= 1 << ADC_CR2_EOCS_Pos;
@@ -179,7 +191,7 @@ void setAngle(int angle)
  * @brief ADC conversion complete interrupt
  * 
  * Called automatically when ADC completes a conversion
- * Alternates between storing CH1 and CH2 data
+ * Cycles through storing CH1, CH2, CH3, and CH4 data
  */
 void ADC_IRQHandler(void)
 {
@@ -189,11 +201,17 @@ void ADC_IRQHandler(void)
         
         if (adcIndex == 0) {
             ADC_DATA1 = sample;              // Store CH1 (PA1)
-        } else {
+            adcIndex = 1;
+        } else if (adcIndex == 1) {
             ADC_DATA2 = sample;              // Store CH2 (PA2)
+            adcIndex = 2;
+        } else if (adcIndex == 2) {
+            ADC_DATA3 = sample;              // Store CH3 (PA3)
+            adcIndex = 3;
+        } else {
+            ADC_DATA4 = sample;              // Store CH4 (PA4)
+            adcIndex = 0;
         }
-        
-        adcIndex ^= 1;                       // Toggle 0 <-> 1
     }
 }
 
@@ -395,25 +413,22 @@ void clearCommandBuffer(void)
  * Display Format:
  * 
  * AUTO Mode:
- * Line 1: "AUTO V1:X.XX    "  (Sensor 1 voltage)
- * Line 2: "A:XX V2:X.XX    "  (Angle and Sensor 2 voltage)
+ * Line 1: "V1:X.X V2:X.X   "
+ * Line 2: "V3:X.X T:XX.XC  "
  * 
  * MANUAL Mode:
- * Line 1: "MANUAL Ang:XX   "  (Current angle)
- * Line 2: "                "  (Blank)
+ * Line 1: "V1:X.X V2:X.X   "
+ * Line 2: "V3:X.X T:XX.XC  "
  */
 void displayStatus(void)
 {
     char line1[17], line2[17];
     
-    if (currentMode == MODE_AUTO) {
-        sprintf(line1, "AUTO V1:%.2f    ", adcVoltage1);
-        sprintf(line2, "A:%d V2:%.2f    ", angle, adcVoltage2);
-    }
-    else {
-        sprintf(line1, "MANUAL Ang:%d   ", angle);
-        sprintf(line2, "                ");
-    }
+    // Format: "V1:1.2 V2:1.2   "
+    sprintf(line1, "V1:%.1f V2:%.1f   ", adcVoltage1, adcVoltage2);
+    
+    // Format: "V3:1.2 T:25.0C  "
+    sprintf(line2, "V3:%.1f T:%.1fC   ", adcVoltage3, temperature);
     
     place_lcd_cursor(0x80);
     lcd_print_str(line1);
@@ -531,6 +546,11 @@ int main(void)
             // Convert ADC values to voltages (Vref = 3.0V, 10-bit resolution)
             adcVoltage1 = 3.0 * (float)ADC_DATA1 / 1023.0;
             adcVoltage2 = 3.0 * (float)ADC_DATA2 / 1023.0;
+            adcVoltage3 = 3.0 * (float)ADC_DATA3 / 1023.0;
+            adcVoltage4 = 3.0 * (float)ADC_DATA4 / 1023.0;
+            
+            // Convert voltage to temperature (MCP9700A: T = (V - 0.5) / 0.01)
+            temperature = (adcVoltage4 - 0.5) / 0.01;
             
             // Check if there's significant difference between sensors
             // Threshold: 0.05V (prevents jitter from noise)
@@ -570,6 +590,11 @@ int main(void)
             // Read sensors but don't act on them
             adcVoltage1 = 3.0 * (float)ADC_DATA1 / 1023.0;
             adcVoltage2 = 3.0 * (float)ADC_DATA2 / 1023.0;
+            adcVoltage3 = 3.0 * (float)ADC_DATA3 / 1023.0;
+            adcVoltage4 = 3.0 * (float)ADC_DATA4 / 1023.0;
+            
+            // Convert voltage to temperature
+            temperature = (adcVoltage4 - 0.5) / 0.01;
             
             // Servo holds current position
             // Only keypad commands can change angle in this mode
